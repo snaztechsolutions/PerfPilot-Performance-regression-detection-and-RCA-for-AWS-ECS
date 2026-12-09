@@ -1,0 +1,56 @@
+# Regression thresholds
+#
+# relative_pct : a change larger than this percentage counts as a regression
+# direction    : lower_is_better | higher_is_better
+# abs_floor    : changes smaller than this are treated as noise and ignored
+#
+# To override at runtime, put the whole document as JSON in the
+# REGRESSION_THRESHOLDS_JSON environment variable.
+#
+# Metrics with no entry here fall back to the default rule:
+# 15 percent, lower_is_better, abs_floor 0.01.
+
+metrics:
+  # ---- front end (SpeedCurve) ----
+  speedcurve.lcp:
+    relative_pct: 15.0
+    direction: lower_is_better
+    abs_floor: 0.01
+
+  speedcurve.cls:
+    relative_pct: 20.0
+    direction: lower_is_better
+    abs_floor: 0.001
+
+  speedcurve.tti:
+    relative_pct: 15.0
+    direction: lower_is_better
+    abs_floor: 0.01
+
+  # ---- load test (k6) ----
+  k6.http_req_duration.p95:
+    relative_pct: 10.0
+    direction: lower_is_better
+    abs_floor: 2.0          # milliseconds
+
+  k6.http_req_duration.avg:
+    relative_pct: 10.0
+    direction: lower_is_better
+    abs_floor: 2.0
+
+  k6.checkout_duration.p95:
+    relative_pct: 10.0
+    direction: lower_is_better
+    abs_floor: 2.0
+
+  k6.error_rate.pct:
+    relative_pct: 25.0
+    direction: lower_is_better
+    abs_floor: 0.5          # percentage points
+
+  k6.http_reqs.rate:
+    relative_pct: 10.0
+    direction: higher_is_better
+    abs_floor: 1.0          # requests per second
+
+anomaly_hint_with_bedrock: false

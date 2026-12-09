@@ -1,0 +1,31 @@
+# Bedrock AgentCore local state (contains local build paths and account ids)
+.bedrock_agentcore.yaml
+.agentcore/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+.terraform.lock.hcl
+
+# Secrets and local config
+.env
+.env.*
+*.pem
+credentials
+aws-credentials*
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

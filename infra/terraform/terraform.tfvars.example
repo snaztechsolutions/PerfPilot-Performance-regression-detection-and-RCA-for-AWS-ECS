@@ -1,0 +1,25 @@
+# Copy karein: terraform.tfvars
+# Aur apni values daalein.
+
+region = "us-east-1"
+
+vpc_id = "vpc-xxxxxxxxxxxxxxxxx"
+subnet_ids = [
+  "subnet-aaaaaaaaaaaaaaaaa",
+  "subnet-bbbbbbbbbbbbbbbbb",
+]
+
+ecs_cluster_name = "test-ecs-cluster"
+ecs_service_name = "service-a"
+container_image  = "123456789012.dkr.ecr.us-east-1.amazonaws.com/service-a:latest"
+container_port   = 3000
+
+# Kharcha bachana ho to 0 kar ke apply karein.
+# ALB aur ARNs bache rahenge - dobara 1 karne par 2 minute me wapas.
+desired_count = 1
+
+eks_cluster_name  = "my_cluster"
+manage_eks_access = true
+
+# true rakhein - warna ALB galti se delete ho jata hai
+enable_deletion_protection = true

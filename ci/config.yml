@@ -1,0 +1,416 @@
+version: 2.1
+
+jobs:
+  # -------------------------------------------------
+  # 1 Run k6 on EKS
+  # -------------------------------------------------
+  run-k6-on-eks:
+    docker:
+      - image: cimg/python:3.11
+
+    environment:
+      AWS_WEB_IDENTITY_TOKEN_FILE: /tmp/aws-oidc-token
+
+    steps:
+      - checkout
+
+      - run:
+          name: Prepare OIDC token
+          command: |
+            echo "$CIRCLE_OIDC_TOKEN" > /tmp/aws-oidc-token
+
+      - run:
+          name: Install AWS CLI & kubectl
+          command: |
+            set -e
+            sudo apt-get update
+            sudo apt-get install -y curl unzip
+            curl https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip -o awscliv2.zip
+            unzip awscliv2.zip
+            sudo ./aws/install
+            aws --version
+            curl -LO https://dl.k8s.io/release/v1.29.0/bin/linux/amd64/kubectl
+            chmod +x kubectl
+            sudo mv kubectl /usr/local/bin/kubectl
+            kubectl version --client
+
+      - run:
+          name: Verify AWS identity via OIDC
+          command: |
+            aws sts get-caller-identity
+
+      - run:
+          name: Debug EKS values
+          command: |
+            echo "AWS_REGION=[$AWS_REGION]"
+            echo "EKS_CLUSTER_NAME=[$EKS_CLUSTER_NAME]"
+            echo "K6_ENV=[$K6_ENV]"
+            echo "AI_ENABLED=[$AI_ENABLED]"
+
+      - run:
+          name: Connect to EKS
+          command: |
+            aws eks update-kubeconfig \
+              --region ${AWS_REGION} \
+              --name ${EKS_CLUSTER_NAME}
+            kubectl get nodes
+
+      - run:
+          name: Prepare k6 scripts
+          command: |
+            kubectl get ns k6 || kubectl create ns k6
+            kubectl delete configmap k6-scripts -n k6 --ignore-not-found
+            kubectl create configmap k6-scripts \
+              --from-file=k6/${K6_ENV} \
+              -n k6
+
+      - run:
+          name: Create observability secret
+          command: |
+            kubectl create secret generic observability-secret -n k6 \
+              --from-literal=PROMETHEUS_URL="$PROM_REMOTE_WRITE_URL" \
+              --from-literal=PROMETHEUS_USERNAME="$PROM_USERNAME" \
+              --from-literal=PROMETHEUS_PASSWORD="$PROM_PASSWORD" \
+              --from-literal=LOKI_URL="$LOKI_PUSH_URL" \
+              --from-literal=ENVIRONMENT="$K6_ENV" \
+              --from-literal=APPLICATION="k6-load-test" \
+              --from-literal=DATADOG_API_KEY="$DATADOG_API_KEY" \
+              --from-literal=DATADOG_APP_KEY="$DATADOG_APP_KEY" \
+              --from-literal=DATADOG_SITE="$DATADOG_SITE" \
+              --dry-run=client -o yaml | kubectl apply -f -
+
+      - run:
+          name: Run k6 load tests
+          no_output_timeout: 30m
+          command: |
+            set -e
+            kubectl delete job k6-load-test -n k6 --ignore-not-found
+            kubectl apply -f k8s/k6-job.yaml
+
+            echo "Waiting for k6 pod to start..."
+            POD=""
+            for i in $(seq 1 60); do
+              POD=$(kubectl get pods -n k6 -l job-name=k6-load-test \
+                -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+              if [ -n "$POD" ]; then
+                echo "Found pod: $POD"
+                break
+              fi
+              echo "Still waiting for pod..."
+              sleep 5
+            done
+
+            if [ -z "$POD" ]; then
+              echo "k6 pod was not created"
+              kubectl get pods -n k6
+              kubectl describe job k6-load-test -n k6 || true
+              exit 1
+            fi
+
+            echo "Initial pod details:"
+            kubectl get pod "$POD" -n k6 -o wide || true
+            kubectl describe pod "$POD" -n k6 || true
+
+            echo "Waiting for job completion..."
+            for i in $(seq 1 60); do
+              PHASE=$(kubectl get pod "$POD" -n k6 \
+                -o jsonpath='{.status.phase}' 2>/dev/null || echo "")
+              COMPLETE=$(kubectl get job k6-load-test -n k6 \
+                -o jsonpath='{.status.succeeded}' 2>/dev/null || echo "")
+              FAILED=$(kubectl get job k6-load-test -n k6 \
+                -o jsonpath='{.status.failed}' 2>/dev/null || echo "")
+
+              echo "Pod: $PHASE | succeeded: $COMPLETE | failed: $FAILED"
+
+              if [ "$COMPLETE" = "1" ]; then
+                echo "k6 job completed successfully"
+                kubectl logs -n k6 "$POD" | tee k6-output.log
+                exit 0
+              fi
+
+              if [ -n "$FAILED" ] && [ "$FAILED" != "0" ]; then
+                echo "k6 job failed"
+                kubectl describe job k6-load-test -n k6 || true
+                kubectl describe pod "$POD" -n k6 || true
+                kubectl logs -n k6 "$POD" || true
+                exit 1
+              fi
+
+              echo "Recent pod events:"
+              kubectl describe pod "$POD" -n k6 | tail -n 40 || true
+              sleep 30
+            done
+
+            echo "Timed out waiting for k6 job to complete"
+            exit 1
+
+      - store_artifacts:
+          path: k6-output.log
+
+      - run:
+          name: Install AI dependencies
+          command: |
+            if [ "${AI_ENABLED}" = "true" ]; then
+              pip install requests
+            else
+              echo "AI disabled"
+            fi
+
+      - run:
+          name: AI Summary
+          command: |
+            if [ "${AI_ENABLED}" = "true" ]; then
+              python ci/ai_call.py
+            else
+              echo "{}" > ai_response.json
+            fi
+
+      - store_artifacts:
+          path: ai_response.json
+
+      - run:
+          name: Save commit SHAs
+          command: |
+            echo "${CIRCLE_SHA1}" > /tmp/head_sha.txt
+            git rev-parse HEAD~1 > /tmp/base_sha.txt || \
+              echo "${CIRCLE_SHA1}" > /tmp/base_sha.txt
+            echo "Head SHA: $(cat /tmp/head_sha.txt)"
+            echo "Base SHA: $(cat /tmp/base_sha.txt)"
+
+      - persist_to_workspace:
+          root: /tmp
+          paths:
+            - head_sha.txt
+            - base_sha.txt
+
+
+  # -------------------------------------------------
+  # 2 SpeedCurve Trigger + Fetch + Push to Datadog
+  # -------------------------------------------------
+  speedcurve-trigger:
+    docker:
+      - image: cimg/python:3.11
+
+    steps:
+      - checkout
+
+      - attach_workspace:
+          at: /tmp
+
+      - run:
+          name: Install dependencies
+          command: |
+            pip install requests
+
+      - run:
+          name: Trigger SpeedCurve test
+          command: |
+            python ci/speedcurve_post.py
+
+      - run:
+          name: Fetch SpeedCurve metrics and push to Datadog
+          command: |
+            python ci/speedcurve_fetch_and_push.py
+
+      - run:
+          name: Wait for Datadog to ingest metrics
+          command: |
+            echo "Waiting 60 seconds for Datadog to ingest SpeedCurve metrics..."
+            sleep 60
+
+      - store_artifacts:
+          path: speedcurve_response.json
+
+
+  # -------------------------------------------------
+  # 3 Collect CloudWatch Metrics via AgentCore Runtime
+  # (was Lambda, now Bedrock AgentCore Runtime)
+  # Runs PARALLEL with SpeedCurve
+  # -------------------------------------------------
+  collect-cloudwatch-metrics:
+    docker:
+      - image: cimg/python:3.11
+
+    environment:
+      AWS_WEB_IDENTITY_TOKEN_FILE: /tmp/aws-oidc-token
+
+    steps:
+      - checkout
+
+      - run:
+          name: Prepare OIDC token
+          command: |
+            echo "$CIRCLE_OIDC_TOKEN" > /tmp/aws-oidc-token
+
+      - run:
+          name: Install dependencies
+          command: |
+            # A recent boto3 is required: older versions have no
+            # "bedrock-agentcore" client at all (UnknownServiceError)
+            pip install --upgrade "boto3>=1.39.0" "botocore>=1.39.0"
+            python -c "import boto3; print('boto3', boto3.__version__)"
+
+      - run:
+          name: Verify AWS identity
+          command: |
+            python -c "import boto3, json; print(json.dumps(boto3.client('sts').get_caller_identity(), default=str))"
+
+      - run:
+          name: Debug AgentCore values
+          command: |
+            echo "AGENTCORE_RUNTIME_ARN=[$AGENTCORE_RUNTIME_ARN]"
+            echo "AWS_REGION=[$AWS_REGION]"
+            echo "ECS_CLUSTER_NAME=[$ECS_CLUSTER_NAME]"
+            echo "ECS_SERVICE_NAME=[$ECS_SERVICE_NAME]"
+
+      - run:
+          name: Collect CloudWatch metrics via AgentCore Runtime
+          no_output_timeout: 15m
+          command: |
+            python ci/collect_cloudwatch.py
+
+      - store_artifacts:
+          path: cloudwatch_metrics.json
+
+      - persist_to_workspace:
+          root: .
+          paths:
+            - cloudwatch_metrics.json
+
+
+  # -------------------------------------------------
+  # 4 Regression + RCA
+  # Waits for SpeedCurve + CloudWatch both
+  #
+  # Both now run on AgentCore Runtime (they used to be Lambda functions):
+  #   Step A: regression detection -> regression_worker_runtime
+  #   Step B: RCA                  -> rca_worker_runtime
+  #
+  # Set ENABLE_REGRESSION=false to skip both
+  # Set ENABLE_RCA=false to skip RCA only
+  # -------------------------------------------------
+  regression-and-rca:
+    docker:
+      - image: cimg/python:3.11
+
+    environment:
+      AWS_WEB_IDENTITY_TOKEN_FILE: /tmp/aws-oidc-token
+
+    steps:
+      - checkout
+
+      - attach_workspace:
+          at: /tmp
+
+      - run:
+          name: Prepare OIDC token
+          command: |
+            echo "$CIRCLE_OIDC_TOKEN" > /tmp/aws-oidc-token
+
+      - run:
+          name: Install dependencies
+          command: |
+            pip install --upgrade "boto3>=1.39.0" "botocore>=1.39.0" requests
+            python -c "import boto3; print('boto3', boto3.__version__)"
+
+      - run:
+          name: Verify AWS identity
+          command: |
+            python -c "import boto3, json; print(json.dumps(boto3.client('sts').get_caller_identity(), default=str))"
+
+      - run:
+          name: Load CloudWatch metrics
+          command: |
+            if [ -f "cloudwatch_metrics.json" ]; then
+              echo "CloudWatch metrics found:"
+              cat cloudwatch_metrics.json
+            else
+              echo "No CloudWatch metrics"
+              echo '{"passed": false, "summary": {}}' > cloudwatch_metrics.json
+            fi
+
+      - run:
+          name: Check Regression Flag
+          command: |
+            if [ "${ENABLE_REGRESSION}" = "false" ]; then
+              echo "================================================"
+              echo "Regression + RCA DISABLED"
+              echo "Set ENABLE_REGRESSION=true to enable"
+              echo "================================================"
+              echo '{"passed": true, "regression": false, "skipped": true, "reason": "ENABLE_REGRESSION=false"}' > regression_result.json
+              echo '{"passed": true, "skipped": true, "reason": "ENABLE_REGRESSION=false"}' > rca_result.json
+              circleci-agent step halt
+            fi
+            echo "ENABLE_REGRESSION=true - proceeding..."
+            echo "ENABLE_RCA=${ENABLE_RCA:-true}"
+
+      - run:
+          name: Debug values
+          command: |
+            echo "REGRESSION_AGENTCORE_RUNTIME_ARN=[$REGRESSION_AGENTCORE_RUNTIME_ARN]"
+            echo "RCA_AGENTCORE_RUNTIME_ARN=[$RCA_AGENTCORE_RUNTIME_ARN]"
+            echo "AWS_REGION=[$AWS_REGION]"
+            echo "REPO=[${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}]"
+
+      # ---- Step A: regression detection (AgentCore Runtime) ----
+      # Metrics come from Datadog, the baseline from DynamoDB.
+      # To reset the baseline, set PROMOTE_BASELINE=true in the context
+      - run:
+          name: Detect regression via AgentCore Runtime
+          no_output_timeout: 15m
+          command: |
+            python ci/detect_regression.py
+
+      - store_artifacts:
+          path: regression_result.json
+
+      # ---- Step B: RCA (AgentCore Runtime) ----
+      - run:
+          name: Run RCA Agent via AgentCore Runtime
+          no_output_timeout: 15m
+          command: |
+            if [ "${ENABLE_RCA:-true}" = "false" ]; then
+              echo "ENABLE_RCA=false - skipping RCA"
+              echo '{"passed": true, "skipped": true, "reason": "ENABLE_RCA=false"}' > rca_result.json
+            else
+              python ci/run_rca.py
+            fi
+
+      - store_artifacts:
+          path: rca_result.json
+
+      - persist_to_workspace:
+          root: .
+          paths:
+            - regression_result.json
+            - rca_result.json
+
+
+# -------------------------------------------------
+# 5 Workflows
+# -------------------------------------------------
+workflows:
+  version: 2
+  performance-tests:
+    jobs:
+
+      # Step 1: k6 load tests
+      - run-k6-on-eks:
+          context: home-eks-context
+
+      # Step 2a: SpeedCurve (parallel with CloudWatch)
+      - speedcurve-trigger:
+          context: home-eks-context
+
+      # Step 2b: CloudWatch via AgentCore Runtime (parallel with SpeedCurve)
+      - collect-cloudwatch-metrics:
+          context: home-eks-context
+          requires:
+            - run-k6-on-eks
+
+      # Step 3: Regression + RCA (waits for BOTH)
+      - regression-and-rca:
+          context: home-eks-context
+          requires:
+            - speedcurve-trigger
+            - collect-cloudwatch-metrics
